@@ -1,0 +1,333 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Tasker Monitor</title>
+<style>
+  :root {
+    --bg: #f5f7fa;
+    --panel: #ffffff;
+    --border: #e2e6ee;
+    --muted: #6b7280;
+    --text: #1f2937;
+    --pending: #f59e0b;
+    --running: #06b6d4;
+    --completed: #10b981;
+    --failed: #ef4444;
+    --accent: #6366f1;
+    --warn: #b45309;
+  }
+  * { box-sizing: border-box; }
+  body {
+    font-family: -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    margin: 0;
+    padding: 16px;
+  }
+  header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 12px;
+    margin-bottom: 16px;
+  }
+  h1 { font-size: 18px; margin: 0; }
+  .meta { color: var(--muted); font-size: 13px; }
+  .grid {
+    display: grid;
+    grid-template-columns: minmax(0, 2fr) minmax(0, 1fr);
+    gap: 16px;
+  }
+  @media (max-width: 960px) {
+    .grid { grid-template-columns: 1fr; }
+  }
+  .panel {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 12px 14px;
+  }
+  .panel h2 {
+    font-size: 14px;
+    margin: 0 0 8px;
+    color: var(--muted);
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+  }
+  .controls { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 8px; }
+  button {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    color: var(--text);
+    padding: 6px 12px;
+    border-radius: 6px;
+    cursor: pointer;
+    font-size: 13px;
+  }
+  button:hover { background: #eef2ff; border-color: var(--accent); }
+  button.primary { background: var(--accent); color: white; border-color: var(--accent); }
+  button.danger  { background: var(--failed); color: white; border-color: var(--failed); }
+  button.warn    { background: var(--warn); color: white; border-color: var(--warn); }
+  button:disabled { opacity: 0.5; cursor: not-allowed; }
+
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { padding: 6px 8px; text-align: left; border-bottom: 1px solid var(--border); vertical-align: top; }
+  th { background: #f3f4f6; font-weight: 600; color: var(--muted); }
+  td.id-cell { width: 50px; color: var(--muted); }
+  td.status-cell { width: 110px; }
+  td.cmd-cell code { font-family: ui-monospace, SFMono-Regular, monospace; font-size: 12px; }
+
+  .status-tag {
+    display: inline-block;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 600;
+    color: white;
+  }
+  .status-pending  { background: var(--pending); }
+  .status-running  { background: var(--running); }
+  .status-completed{ background: var(--completed); }
+  .status-failed   { background: var(--failed); }
+
+  .stat {
+    display: inline-block;
+    padding: 2px 8px;
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    margin-right: 6px;
+    font-size: 12px;
+    color: var(--muted);
+    background: #f9fafb;
+  }
+  .stat strong { color: var(--text); }
+
+  .switch { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: var(--muted); }
+  .switch input { accent-color: var(--accent); }
+
+  pre.log {
+    background: #0f172a;
+    color: #e5e7eb;
+    border-radius: 6px;
+    padding: 10px;
+    height: 400px;
+    overflow: auto;
+    font-family: ui-monospace, SFMono-Regular, monospace;
+    font-size: 12px;
+    margin: 0;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+  .log-controls { display: flex; gap: 8px; margin-bottom: 6px; }
+  .row-actions { white-space: nowrap; }
+  .row-actions button { padding: 2px 6px; font-size: 12px; }
+
+  .indicator {
+    display: inline-block;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    margin-right: 6px;
+    background: var(--muted);
+  }
+  .indicator.on  { background: var(--completed); }
+  .indicator.off { background: var(--muted); }
+  .indicator.alert { background: var(--failed); animation: pulse 1.2s infinite; }
+  @keyframes pulse {
+    0%   { box-shadow: 0 0 0 0 rgba(239,68,68,0.6); }
+    70%  { box-shadow: 0 0 0 8px rgba(239,68,68,0); }
+    100% { box-shadow: 0 0 0 0 rgba(239,68,68,0); }
+  }
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1>Tasker Monitor — <span id="tasker-id">…</span></h1>
+    <div class="meta">
+      <span class="indicator" id="ind-running"></span><span id="lbl-running">unknown</span> ·
+      <span class="indicator" id="ind-paused"></span><span id="lbl-paused">unknown</span> ·
+      <span class="indicator" id="ind-pof"></span>pause-on-fail: <span id="lbl-pof">off</span> ·
+      <span class="indicator" id="ind-int"></span>interrupt: <span id="lbl-int">none</span>
+    </div>
+  </div>
+  <div class="controls">
+    <button id="btn-pause"   class="warn">Pause</button>
+    <button id="btn-resume"  class="primary">Resume</button>
+    <button id="btn-interrupt" class="danger">Interrupt running task</button>
+    <label class="switch"><input type="checkbox" id="chk-pof"/> pause if a task fails</label>
+  </div>
+</header>
+
+<div class="grid">
+  <section class="panel">
+    <h2>Task Queue</h2>
+    <div id="stats"></div>
+    <div id="current-task" class="meta" style="margin: 6px 0;"></div>
+    <div style="overflow:auto;">
+      <table id="task-table">
+        <thead>
+          <tr>
+            <th>#</th>
+            <th>Status</th>
+            <th>Command</th>
+            <th>Work Dir</th>
+            <th></th>
+          </tr>
+        </thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="panel">
+    <h2>Log</h2>
+    <div class="log-controls">
+      <button id="btn-log-refresh">Refresh</button>
+      <label class="switch"><input type="checkbox" id="chk-autoscroll" checked/> auto-scroll</label>
+    </div>
+    <pre class="log" id="log"></pre>
+  </section>
+</div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+
+async function api(method, path, body) {
+  const opts = { method, headers: { "Content-Type": "application/json" } };
+  if (body !== undefined) opts.body = JSON.stringify(body);
+  const r = await fetch(path, opts);
+  if (!r.ok) throw new Error(path + " -> " + r.status);
+  const ct = r.headers.get("content-type") || "";
+  if (ct.includes("application/json")) return r.json();
+  return r.text();
+}
+
+function fmtTime(ts) {
+  if (!ts) return "";
+  const d = new Date(ts * 1000);
+  return d.toLocaleString();
+}
+
+function setIndicator(el, on, alert=false) {
+  el.classList.remove("on", "off", "alert");
+  el.classList.add(alert ? "alert" : (on ? "on" : "off"));
+}
+
+async function refreshState() {
+  let s;
+  try { s = await api("GET", "/api/state"); }
+  catch (e) { console.error(e); return; }
+
+  $("tasker-id").textContent = s.tasker_id;
+
+  setIndicator($("ind-running"), s.running);
+  $("lbl-running").textContent = s.running ? "running" : "stopped";
+
+  setIndicator($("ind-paused"), s.paused);
+  $("lbl-paused").textContent = s.paused ? "paused" : "active";
+
+  setIndicator($("ind-pof"), s.pause_on_fail);
+  $("lbl-pof").textContent = s.pause_on_fail ? "on" : "off";
+  $("chk-pof").checked = s.pause_on_fail;
+
+  setIndicator($("ind-int"), s.interrupt_pending, s.interrupt_pending);
+  $("lbl-int").textContent = s.interrupt_pending ? "PENDING" : "none";
+
+  // Stats
+  const counts = { pending: 0, running: 0, completed: 0, failed: 0 };
+  for (const k of Object.keys(s.tasks)) {
+    const st = s.tasks[k].status;
+    if (counts[st] !== undefined) counts[st]++;
+  }
+  $("stats").innerHTML =
+    `<span class="stat">total <strong>${Object.keys(s.tasks).length}</strong></span>` +
+    `<span class="stat">pending <strong>${counts.pending}</strong></span>` +
+    `<span class="stat">running <strong>${counts.running}</strong></span>` +
+    `<span class="stat">completed <strong>${counts.completed}</strong></span>` +
+    `<span class="stat">failed <strong>${counts.failed}</strong></span>`;
+
+  // Current task line
+  if (s.current_task) {
+    const t = s.current_task;
+    const elapsed = Math.max(0, Math.floor(s.now - t.started_at));
+    $("current-task").innerHTML =
+      `<strong>now running</strong> task #${t.task_id} for ${elapsed}s — <code>${escapeHtml(t.command)}</code>`;
+  } else {
+    $("current-task").textContent = "";
+  }
+
+  // Table
+  const tbody = $("task-table").querySelector("tbody");
+  tbody.innerHTML = "";
+  const ids = Object.keys(s.tasks).sort((a, b) => parseInt(a) - parseInt(b));
+  for (const id of ids) {
+    const t = s.tasks[id];
+    const tr = document.createElement("tr");
+    tr.innerHTML =
+      `<td class="id-cell">${id}</td>` +
+      `<td class="status-cell"><span class="status-tag status-${t.status}">${t.status}</span></td>` +
+      `<td class="cmd-cell"><code>${escapeHtml(t.cmd)}</code></td>` +
+      `<td class="dir-cell"><code>${escapeHtml(t.wd)}</code></td>` +
+      `<td class="row-actions">
+         <button data-act="rerun" data-pos="${id}">rerun</button>
+         <button data-act="remove" data-pos="${id}" class="danger">remove</button>
+       </td>`;
+    tbody.appendChild(tr);
+  }
+}
+
+function escapeHtml(s) {
+  return String(s ?? "").replace(/[&<>"']/g, (c) => (
+    { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]
+  ));
+}
+
+async function refreshLog() {
+  try {
+    const text = await api("GET", "/api/log?tail=400");
+    const el = $("log");
+    el.textContent = text;
+    if ($("chk-autoscroll").checked) el.scrollTop = el.scrollHeight;
+  } catch (e) {
+    console.error(e);
+  }
+}
+
+$("btn-pause").addEventListener("click",     async () => { await api("POST", "/api/pause");     refreshState(); });
+$("btn-resume").addEventListener("click",    async () => { await api("POST", "/api/resume");    refreshState(); });
+$("btn-interrupt").addEventListener("click", async () => {
+  if (!confirm("Interrupt the currently running task?\n\nWill send SIGINT, then double-SIGINT after 60s, then SIGKILL.")) return;
+  await api("POST", "/api/interrupt");
+  refreshState();
+});
+$("chk-pof").addEventListener("change", async (e) => {
+  await api("POST", "/api/pause_on_fail", { enabled: e.target.checked });
+  refreshState();
+});
+$("btn-log-refresh").addEventListener("click", refreshLog);
+
+document.addEventListener("click", async (e) => {
+  const btn = e.target.closest("button[data-act]");
+  if (!btn) return;
+  const pos = parseInt(btn.dataset.pos, 10);
+  const act = btn.dataset.act;
+  if (act === "rerun") {
+    await api("POST", "/api/rerun", { pos });
+  } else if (act === "remove") {
+    if (!confirm(`Remove task #${pos}?`)) return;
+    await api("POST", "/api/remove", { pos });
+  }
+  refreshState();
+});
+
+refreshState();
+refreshLog();
+setInterval(refreshState, 2000);
+setInterval(refreshLog,   3000);
+</script>
+</body>
+</html>

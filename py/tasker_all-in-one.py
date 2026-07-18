@@ -1,15 +1,19 @@
 """
-python tasker_all-in-one.py <tasker_id> <mode>
-Requirements:
-    (auto_email) pip install python-dotenv
-    (auto_email) pip install PySocks
+python tasker_all-in-one.py <tasker_id> <mode> [args ...] [--monitor [PORT]]
 
-An combined version of auto_email.py, logger.py and tasker.py.
+A queue-based task runner with crash-resilient locking, interruptible tasks,
+optional pause-on-fail behavior, and an optional web monitor.
+
+Email notifications are delegated to the external script `~/my/auto_email.py`.
 
 You should NOT manually change the files under ~/my/.tasker/ directory:
 * Do NOT manually MODIFY the tasker file 'tasker.<id>.json'
 * Do NOT manually REMOVE the run file '.tasker.<id>.run'
 * Do NOT manually REMOVE the lock file '.tasker.<id>.lock'
+
+Companion files:
+* `auto_email.py`         — external email script (`~/my/auto_email.py`)
+* `tasker_monitor.html`   — UI for the optional web monitor
 """
 # ------ global variables ------ #
 
@@ -18,283 +22,73 @@ from pathlib import Path
 LOG_LEVEL = "INFO"
 CWD_PATH = Path.cwd()
 SEND_EMAIL = True
-SOCKS_PORT = 63333  # or None
-EMAIL_CONFIG = "~/my/_env/email.env"
+EMAIL_SCRIPT = "~/my/auto_email.py"
 MAX_SUBJECT_LENGTH = 50
+
+# Interrupt escalation timing (seconds)
+INTERRUPT_STAGE_TIMEOUT = 60
+# Default monitor port
+DEFAULT_MONITOR_PORT = 7788
 
 # ----------- import ----------- #
 
-# logger
+import argparse
+import datetime
+import functools
+import http.server
+import json
 import logging
+import os
+import re
+import shutil
+import signal
+import socketserver
+import subprocess
 import sys
 import textwrap
-from typing import Tuple
-# tasker
-import argparse
-import functools
-import json
-import shutil
-import subprocess
 import threading
 import time
-from typing import List
-# auto_email
-if SEND_EMAIL:
-    if SOCKS_PORT in range(1, 65536):
-        import socks  # `pip install PySocks`
-        import socket
-        socks.set_default_proxy(socks.SOCKS5, "127.0.0.1", SOCKS_PORT)
-        socket.socket = socks.socksocket
-    elif SOCKS_PORT is not None:
-        raise ValueError("SOCKS_PORT must be in range 1-65535 or None")
-    import datetime
-    import os
-    import smtplib
-    from dotenv import load_dotenv  # `pip install python-dotenv`
-    from email.mime.multipart import MIMEMultipart
-    from email.mime.text import MIMEText
+import urllib.parse
+from typing import List, Optional, Tuple
 
 # -------------------------- auto_email -------------------------- #
 
-def load_config(config_env):
-    env_path = os.path.expanduser(config_env or "~/my/_env/email.env")
-    if not os.path.exists(env_path):
-        raise FileNotFoundError(f"{env_path} dose not exist")
-    load_dotenv(env_path)
-    
-    # Read email configurations
-    device = os.getenv('DEVICE') or "unknown"
-    smtp_server = os.getenv('SMTP_SERVER') or "smtp.163.com"
-    port = int(os.getenv('SMTP_PORT') or 465)
-    sender_email = os.getenv('SENDER_EMAIL')
-    password = os.getenv('SENDER_PASSWORD')
-    receiver_emails_str = os.getenv('RECEIVER_EMAILS') or os.getenv('RECEIVER_EMAIL')
-    if receiver_emails_str:
-        receiver_emails = [email.strip() for email in receiver_emails_str.split(',')]
-    else:
-        receiver_emails = []
-    
-    # Varify required configurations
-    if not all([smtp_server, sender_email, password]) or not receiver_emails:
-        raise ValueError("Missing required email configuration in environment variables")
-    
-    return device, smtp_server, port, sender_email, password, receiver_emails
-
-def send_email(subject, content, config_env=None, content_type="plain"):
-    device, smtp_server, port, sender_email, password, receiver_emails = load_config(config_env)
-
-    # Set the email header
-    full_subject = f"[{device}]" + " " + subject
-    if len(full_subject) > MAX_SUBJECT_LENGTH:
-        raise ValueError(f"Subject length exceeds {MAX_SUBJECT_LENGTH} characters")
-    
-    if content_type == "html":
-        html_content = get_html_email(full_subject, content, device=device)
-        msg = MIMEMultipart("alternative")
-        msg.attach(MIMEText("Please use an HTML supported email client to view this email.", "plain", "utf-8"))
-        msg.attach(MIMEText(html_content, "html", "utf-8"))
-    elif content_type == "plain":
-        msg = MIMEText(content, "plain", "utf-8")
-    else:
-        raise ValueError("Unsupported content type. Use 'plain' or 'html'.")
-    
-    msg['Subject'] = full_subject
-    msg['From'] = sender_email
-    # Display the first recipient, actually sent to all
-    msg['To'] = receiver_emails[0] if receiver_emails else ""
-
-    # For testing: write email to local file instead of sending
-    # with open("tmp.html", "w", encoding="utf-8") as f:
-    #     if content_type == "html": f.write(html_content)
-    # return
-
+def send_email(subject: str, content: str, content_type: str = "html",
+               footer: Optional[str] = None) -> bool:
+    """
+    Delegate sending to the external script ~/my/auto_email.py.
+    Returns True on success, False otherwise.
+    """
+    if not SEND_EMAIL:
+        return False
+    script = os.path.expanduser(EMAIL_SCRIPT)
+    if not os.path.exists(script):
+        try:
+            logger.logger.error(f"Email script not found: {script}")
+        except Exception:
+            pass
+        return False
+    full_subject = subject if len(subject) <= MAX_SUBJECT_LENGTH else subject[:MAX_SUBJECT_LENGTH-1] + "…"
+    cmd = [sys.executable, script, full_subject, content,
+           "--content-type", content_type]
+    if footer:
+        cmd.extend(["--footer", footer])
     try:
-        # Select connection type based on port
-        if port == 465:
-            server = smtplib.SMTP_SSL(smtp_server, port)
-        else:
-            server = smtplib.SMTP(smtp_server, port)
-            server.starttls()  # Enable TLS for non-SSL ports
-        
-        server.login(sender_email, password)
-        server.sendmail(sender_email, receiver_emails, msg.as_string())
-        server.quit()
-    
-    except smtplib.SMTPAuthenticationError:
-        raise RuntimeError("Failed to authenticate with the SMTP server. "
-                          f"Please enable SMTP service on {sender_email} and change password into authorization code.")
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        if result.returncode == 0:
+            return True
+        try:
+            logger.logger.error(f"auto_email.py failed (code {result.returncode}): "
+                                f"{result.stderr.strip() or result.stdout.strip()}")
+        except Exception:
+            pass
+        return False
     except Exception as e:
-        raise RuntimeError(f"Failed to send email - {str(e)}")
-
-def get_html_email(subject, content, device=None):
-    return f"""
-<!DOCTYPE html>
-<html lang="zh-CN">
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>{subject}</title>
-    <style>
-        body {{
-            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
-            line-height: 1.6;
-            color: #333;
-            background-color: #f5f7fa;
-            margin: 0;
-            padding: 20px;
-        }}
-        .email-container {{
-            max-width: 600px;
-            margin: 0 auto;
-            background: white;
-            border-radius: 5px;
-            box-shadow: 0 2px 4px rgba(0, 0, 0, 0.1);
-            overflow: hidden;
-        }}
-        .email-header {{
-            background: #e0dde9;
-            color: #495057;
-            padding: 15px 20px;
-            border-bottom: 1px solid #e9ecef;
-        }}
-        .email-header h1 {{
-            margin: 0;
-            font-size: 18px;
-            font-weight: 600;
-            text-align: left;
-        }}
-        .email-body {{
-            padding: 20px;
-        }}
-        .info-item {{
-            margin: 10px 0;
-            padding: 8px 0;
-            border-bottom: 1px solid #eee;
-        }}
-        .info-item:last-child {{
-            border-bottom: none;
-        }}
-        .label {{
-            font-weight: 600;
-            color: #555;
-            display: inline-block;
-            width: 120px;
-        }}
-        .value {{
-            color: #333;
-        }}
-        .error {{
-            color: #e74c3c;
-            font-weight: bold;
-        }}
-        .success {{
-            color: #27ae60;
-            font-weight: bold;
-        }}
-        .warning {{
-            color: #f39c12;
-            font-weight: bold;
-        }}
-        code {{
-            background: #f4f4f4;
-            color: #333;
-            padding: 2px 4px;
-            border-radius: 3px;
-            font-family: 'Courier New', monospace;
-            font-size: 0.9em;
-            border: 1px solid #ddd;
-        }}
-        .note {{
-            background-color: #fff9db;
-            border-left: 4px solid #ffd43b;
-            padding: 15px;
-            margin-top: 20px;
-            border-radius: 0 4px 4px 0;
-        }}
-        .email-footer {{
-            background: #f8f9fa;
-            padding: 1px 20px;
-            text-align: center;
-            color: #666;
-            font-size: 12px;
-            border-top: 1px solid #e9ecef;
-        }}
-        .timestamp {{
-            color: #999;
-            font-size: 12px;
-            text-align: right;
-            margin-top: 20px;
-        }}
-        .table-container {{
-            max-width: 100%;
-            overflow-x: auto;
-            margin: 15px 0;
-        }}
-        table {{
-            width: 100%;
-            border-collapse: collapse;
-            min-width: 500px;
-        }}
-        th {{
-            background-color: #f0ebe5;
-            font-weight: 600;
-            text-align: left;
-            padding: 10px 12px;
-            border-bottom: 2px solid #dee2e6;
-        }}
-        td {{
-            padding: 8px 12px;
-            border-bottom: 1px solid #dee2e6;
-            vertical-align: top;
-        }}
-        tr:nth-child(even) {{
-            background-color: #fdfbf7;
-        }}
-        tr:hover {{
-            background-color: #e9ecef;
-        }}
-        .id-cell {{
-            min-width: 50px;
-            max-width: 50px;
-            word-wrap: break-word;
-        }}
-        .status-cell {{
-            min-width: 100px;
-            max-width: 100px;
-            word-wrap: break-word;
-        }}
-        .command-cell {{
-            min-width: 400px;
-            max-width: 400px;
-            word-break: break-all;
-        }}
-        .directory-cell {{
-            min-width: 250px;
-            max-width: 250px;
-            word-break: break-all;
-        }}
-    </style>
-</head>
-<body>
-    <div class="email-container">
-        <div class="email-header">
-            <h1>{subject}</h1>
-        </div>
-        <div class="email-body">
-            <div class="content">
-                {content}
-            </div>
-            <div class="timestamp">
-                Send time: {(device+' • ') if device is not None else ''}{datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}
-            </div>
-        </div>
-        <div class="email-footer">
-            <p>This email was sent automatically</p>
-        </div>
-    </div>
-</body>
-</html>
-"""
+        try:
+            logger.logger.error(f"Failed to invoke auto_email.py: {e}")
+        except Exception:
+            pass
+        return False
 
 # ---------------------------- logger ---------------------------- #
 
@@ -323,119 +117,176 @@ def format_message(message: str, width=80,
     return result
 
 class LogDivider:
-    def __init__(self, log_file: str, width=80):
+    def __init__(self, log_file: str, width=80, file_only=False):
         self.log_file = log_file
         self.width = width
-    
-    def _write(self, message: str):
-        with open(self.log_file, "a") as f:
-            f.write(message)
-        print(message, end="")
+        self.file_only = file_only
 
-    def write(self, message: str, end="\n"):
+    def _write(self, message: str, console_only: bool = False):
+        if not console_only:
+            with open(self.log_file, "a") as f:
+                f.write(message)
+        if not self.file_only:
+            print(message, end="")
+
+    def write(self, message: str, end="\n", console_only: bool = False):
         """
-        Write a message to the log file and print it to the console. \\
+        Write a message to the log file and print it to the console.
         The message will be formatted to fit within the specified width.
-        
+        Pass console_only=True to skip writing to the log file (useful for ls/la output).
+
         :param message: should **NOT** have any 'Enter'.
         """
-        with open(self.log_file, "a") as f:
-            message = format_message(message, self.width, indent_width=2)
-            f.write(message + end)
-        print(message, end=end)
+        formatted = format_message(message, self.width, indent_width=2)
+        if not console_only:
+            with open(self.log_file, "a") as f:
+                f.write(formatted + end)
+        if not self.file_only:
+            print(formatted, end=end)
 
-    def blank(self):
+    def blank(self, console_only: bool = False):
         """
         Single line - A blank line.
         """
-        self._write("\n")
+        self._write("\n", console_only=console_only)
 
-    def _line(self, char: str):
+    def _line(self, char: str, console_only: bool = False):
         """
         Single line - A line filled with `char` characters.
         """
-        self._write(char[0] * self.width + "\n")
+        self._write(char[0] * self.width + "\n", console_only=console_only)
 
-    def _word_line(self, word: str, char: str) -> str:
+    def _word_line(self, word: str, char: str, console_only: bool = False) -> str:
         """
         Single line - Centralize the word and fill the line with `char` characters.
         """
-        self._write(f" {word} ".center(self.width, char[0]) + "\n")
+        self._write(f" {word} ".center(self.width, char[0]) + "\n", console_only=console_only)
 
-    def line(self):
-        self._line("-")
+    def line(self, console_only: bool = False):
+        self._line("-", console_only=console_only)
 
-    def dline(self):
-        self._line("=")
+    def dline(self, console_only: bool = False):
+        self._line("=", console_only=console_only)
 
-    def word_line(self, word: str):
-        self._word_line(word, "-")
+    def word_line(self, word: str, console_only: bool = False):
+        self._word_line(word, "-", console_only=console_only)
+
+# ANSI color codes (8-color, broadly compatible)
+ANSI_RESET = "\033[0m"
+ANSI_DIM = "\033[2m"
+ANSI_BOLD = "\033[1m"
+LEVEL_COLORS = {
+    "DEBUG":    "\033[36m",        # cyan
+    "INFO":     "\033[32m",        # green
+    "WARNING":  "\033[33m",        # yellow
+    "ERROR":    "\033[31m",        # red
+    "CRITICAL": "\033[1;37;41m",   # bold white on red
+}
+
+def _strip_ansi(text: str) -> str:
+    return re.sub(r"\x1b\[[0-9;]*m", "", text)
 
 class WrappingFormatter(logging.Formatter):
-    def __init__(self, fmt, datefmt=None, width=80, start_from=30):
+    def __init__(self, fmt, datefmt=None, width=80, start_from=30, colored=False):
         super().__init__(fmt, datefmt)
         self.width = width
         self.start_from = start_from
-        
+        self.colored = colored
+
     def format(self, record):
         # Get the formatted message using the parent formatter
         formatted = super().format(record)
-        
+
         # Split into prefix (everything before the message) and the actual message
         parts = formatted.split(' | ', 1)
         if len(parts) != 2:
             return formatted  # Fallback if format doesn't match expected pattern
-            
+
         prefix, message = parts
         prefix_with_separator = prefix + ' | '
-        
+
         # Calculate available width for the first line (actual prefix length)
         first_line_width = self.width - len(prefix_with_separator)
         # Calculate available width for continuation lines (considering start_from indentation)
         continuation_width = self.width - self.start_from
-        
+
         if first_line_width <= 0 or continuation_width <= 0:
             return formatted  # Not enough space for wrapping
-        
-        return prefix_with_separator + format_message(
-            message, width=self.width, 
-            indent_width=self.start_from, 
+
+        body = prefix_with_separator + format_message(
+            message, width=self.width,
+            indent_width=self.start_from,
             first_line_width=first_line_width
         )
+        if not self.colored:
+            return body
+        color = LEVEL_COLORS.get(record.levelname, "")
+        if not color:
+            return body
+        # Color the level token at start of the prefix and dim the timestamp
+        return _colorize_log_line(body, record.levelname, color)
 
-def get_logger(name: str, datefmt="%m-%d,%H:%M:%S", level=logging.INFO, 
-               width=80, start_from=30) -> Tuple[logging.Logger, LogDivider]:
+def _colorize_log_line(line: str, levelname: str, color: str) -> str:
+    # The format places the levelname first (left-padded to 8 chars).
+    if not line.startswith(levelname):
+        return line
+    # Wrap level token in color, dim the timestamp portion before ' | '
+    head, sep, tail = line.partition(' | ')
+    # head looks like: "INFO     06-08,12:34:56.789"
+    pieces = head.split(None, 1)
+    if len(pieces) == 2:
+        level_tok, rest = pieces
+        head = f"{color}{ANSI_BOLD}{level_tok}{ANSI_RESET} {ANSI_DIM}{rest}{ANSI_RESET}"
+    else:
+        head = f"{color}{ANSI_BOLD}{head}{ANSI_RESET}"
+    return f"{head}{sep}{tail}"
+
+class _StripAnsiFileHandler(logging.FileHandler):
+    """File handler that strips ANSI escape codes before writing."""
+    def emit(self, record):
+        try:
+            msg = self.format(record)
+            stream = self.stream
+            stream.write(_strip_ansi(msg) + self.terminator)
+            self.flush()
+        except Exception:
+            self.handleError(record)
+
+def get_logger(name: str, datefmt="%m-%d,%H:%M:%S", level=logging.INFO,
+               width=80, start_from=30, file_only=False) -> Tuple[logging.Logger, LogDivider]:
     """
     Get a logger by a specified name.
     return: logger & divider (log_divider)
     """
-    log_divider = LogDivider(name + ".log", width)
+    log_divider = LogDivider(name + ".log", width, file_only=file_only)
 
     logger = logging.getLogger(name)
     logger.setLevel(level)
     logger.propagate = False
-    
+
     for h in list(logger.handlers):  # Clear old handlers
         logger.removeHandler(h)
 
-    # Create the wrapping formatter
-    formatter = WrappingFormatter(
+    file_formatter = WrappingFormatter(
         fmt="%(levelname)-8s %(asctime)s.%(msecs)03d | %(message)s",
-        datefmt=datefmt,
-        width=width,
-        start_from=start_from
+        datefmt=datefmt, width=width, start_from=start_from, colored=False,
     )
 
-    file_handler = logging.FileHandler(log_divider.log_file, mode="a", encoding="utf-8")
+    file_handler = _StripAnsiFileHandler(log_divider.log_file, mode="a", encoding="utf-8")
     file_handler.setLevel(level)
-    file_handler.setFormatter(formatter)
-
-    console_handler = logging.StreamHandler(sys.stdout)
-    console_handler.setLevel(level)
-    console_handler.setFormatter(formatter)
-
+    file_handler.setFormatter(file_formatter)
     logger.addHandler(file_handler)
-    logger.addHandler(console_handler)
+
+    if not file_only:
+        console_formatter = WrappingFormatter(
+            fmt="%(levelname)-8s %(asctime)s.%(msecs)03d | %(message)s",
+            datefmt=datefmt, width=width, start_from=start_from,
+            colored=sys.stdout.isatty(),
+        )
+        console_handler = logging.StreamHandler(sys.stdout)
+        console_handler.setLevel(level)
+        console_handler.setFormatter(console_formatter)
+        logger.addHandler(console_handler)
 
     return logger, log_divider
 
@@ -443,30 +294,114 @@ class Logger:
     """
     MAKE SURE the logger message does **NOT** have any **'Enter'** characters.
     """
-    def __init__(self, name: str, datefmt="%m-%d,%H:%M:%S", level=logging.INFO, 
-                       width=80, start_from=30):
+    def __init__(self, name: str, datefmt="%m-%d,%H:%M:%S", level=logging.INFO,
+                       width=80, start_from=30, file_only=False):
         assert level in [
                 logging.DEBUG, logging.INFO, logging.WARNING, logging.ERROR, logging.CRITICAL,
                 "DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"
             ], f"Invalid logger level: {level}"
-        self.logger, self.divider = get_logger(name, datefmt, level, width, start_from)
+        self.logger, self.divider = get_logger(name, datefmt, level, width, start_from, file_only=file_only)
 
 # ---------------------------- tasker ---------------------------- #
 
-def lock() -> bool:
-    if lock_file.exists():
-        logger.logger.debug("Lock file already exists. Another instance may be running.")
+def _pid_alive(pid: int) -> bool:
+    """Return True if the given PID is alive on this machine."""
+    if pid <= 0:
         return False
-    lock_file.touch(exist_ok=False)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        # Process exists but we can't signal it; treat as alive.
+        return True
+    except OSError:
+        return False
+    return True
+
+def _read_lock_owner() -> Optional[int]:
+    """Return PID of the lock owner, or None if not parsable."""
+    try:
+        text = lock_file.read_text().strip()
+        return int(text)
+    except (FileNotFoundError, ValueError, OSError):
+        return None
+
+def _take_stale_lock_if_needed() -> bool:
+    """
+    If the lock file exists but its owner PID is dead, remove it.
+    Returns True if a stale lock was reclaimed.
+    """
+    if not lock_file.exists():
+        return False
+    pid = _read_lock_owner()
+    if pid is None or not _pid_alive(pid):
+        try:
+            lock_file.unlink()
+            try:
+                logger.logger.warning(f"Removed stale lock file (owner pid={pid}).")
+            except Exception:
+                pass
+            return True
+        except FileNotFoundError:
+            return True
+        except Exception as e:
+            try:
+                logger.logger.error(f"Failed to remove stale lock: {e}")
+            except Exception:
+                pass
+    return False
+
+def lock() -> bool:
+    """
+    Try to acquire the lock atomically. Writes our PID into the lock file.
+    Returns False if a live process owns it. Reclaims stale locks automatically.
+    """
+    # Atomic create-exclusive
+    try:
+        fd = os.open(str(lock_file), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+    except FileExistsError:
+        # Either a live owner or a stale lock from a crash
+        if _take_stale_lock_if_needed():
+            return lock()  # retry once after reclaiming
+        return False
+    except OSError as e:
+        try:
+            logger.logger.error(f"Lock open error: {e}")
+        except Exception:
+            pass
+        return False
+    try:
+        os.write(fd, str(os.getpid()).encode())
+    finally:
+        os.close(fd)
     return True
 
 def check_lock() -> bool:
-    return lock_file.exists()
+    """Return True iff a *live* lock owner exists."""
+    if not lock_file.exists():
+        return False
+    pid = _read_lock_owner()
+    if pid is None or not _pid_alive(pid):
+        # Stale; clear it so callers don't busy-wait
+        _take_stale_lock_if_needed()
+        return False
+    return True
 
 def unlock():
     if not lock_file.exists():
         logger.logger.warning("Failed to unlock - lock file not exists.")
-    else: lock_file.unlink()
+        return
+    pid = _read_lock_owner()
+    if pid not in (None, os.getpid()):
+        logger.logger.warning(f"Lock owned by pid={pid}, not us; skip unlock.")
+        return
+    try:
+        lock_file.unlink()
+    except FileNotFoundError:
+        pass
+    except Exception as e:
+        logger.logger.error(f"Failed to unlock: {e}")
 
 def synchronized(level="positive"):
     """
@@ -480,8 +415,11 @@ def synchronized(level="positive"):
         def wrapper(*args, **kwargs):
             while not lock() if level == "positive" else check_lock():
                 time.sleep(1)  # Wait for the lock to be released
-            result = func(*args, **kwargs)
-            if level == "positive": unlock()
+            try:
+                result = func(*args, **kwargs)
+            finally:
+                if level == "positive":
+                    unlock()
             return result
         return wrapper
     return decorator
@@ -512,13 +450,15 @@ class Task:
         self.work_dir: str = work_dir
         self.command: str = command
         self.status: str = status
+        # Live process handle, set during run()
+        self.proc: Optional[subprocess.Popen] = None
         assert self.status in ["pending", "running", "completed", "failed"], "Invalid status"
-    
+
     @synchronized()
     def save(self, require: str):
         try:
             tasks = load_tasks()
-            if not isinstance(tasks, dict) or not require in ["pending", "running"]: 
+            if not isinstance(tasks, dict) or not require in ["pending", "running"]:
                 raise ValueError("")
             found = False
             for k, v in tasks.items():  # First task whose content is same with the current task
@@ -537,14 +477,68 @@ class Task:
             shutil.copy(str(tasker_file), str(tasker_file) + ".copy")
             with open(tasker_file, 'w') as f:
                 json.dump(tasks, f, indent=4)
-        
+
         except Exception as e:
             logger.logger.error(f"Error saving task `{self.command}`: {e}. "
                                 "This may cause fatal error. Please check.")
         except KeyboardInterrupt:
             logger.logger.error(f"Keyboard interrupt received while saving task `{self.command}`. "
                                 "This may cause fatal error. Please check.")
-        finally: pass
+
+    def _wait_with_interrupt_check(self, poll_interval: float = 0.5) -> int:
+        """
+        Wait for self.proc to terminate, while watching the interrupt file.
+        Escalation plan:
+            1) interrupt file appears -> SIGINT
+            2) wait INTERRUPT_STAGE_TIMEOUT seconds -> two more SIGINTs
+            3) wait INTERRUPT_STAGE_TIMEOUT seconds -> SIGKILL
+        Returns the process exit code.
+        """
+        stage = 0
+        stage_started_at = None
+        while True:
+            ret = self.proc.poll()
+            if ret is not None:
+                return ret
+
+            interrupt_requested = interrupt_file.exists() if interrupt_file else False
+            if interrupt_requested or stage > 0:
+                now = time.time()
+                if stage == 0 and interrupt_requested:
+                    logger.logger.warning(f"[INTERRUPT] Stage 1: SIGINT to task {self.task_id}.")
+                    self._send_signal_to_process_group(signal.SIGINT)
+                    stage = 1
+                    stage_started_at = now
+                elif stage == 1 and (now - stage_started_at) >= INTERRUPT_STAGE_TIMEOUT:
+                    logger.logger.warning(f"[INTERRUPT] Stage 2: double SIGINT to task {self.task_id}.")
+                    self._send_signal_to_process_group(signal.SIGINT)
+                    time.sleep(0.2)
+                    self._send_signal_to_process_group(signal.SIGINT)
+                    stage = 2
+                    stage_started_at = now
+                elif stage == 2 and (now - stage_started_at) >= INTERRUPT_STAGE_TIMEOUT:
+                    logger.logger.error(f"[INTERRUPT] Stage 3: SIGKILL to task {self.task_id}.")
+                    self._send_signal_to_process_group(signal.SIGKILL)
+                    stage = 3
+                    stage_started_at = now
+                elif stage == 3 and (now - stage_started_at) >= 5:
+                    # Already killed; just wait for OS to reap
+                    pass
+            time.sleep(poll_interval)
+
+    def _send_signal_to_process_group(self, sig: int):
+        if self.proc is None or self.proc.poll() is not None:
+            return
+        try:
+            # On POSIX, we started with start_new_session=True, so we can target the group
+            os.killpg(os.getpgid(self.proc.pid), sig)
+        except (ProcessLookupError, PermissionError):
+            try:
+                self.proc.send_signal(sig)
+            except Exception:
+                pass
+        except Exception as e:
+            logger.logger.error(f"Failed to send signal {sig} to task {self.task_id}: {e}")
 
     def run(self):
         """
@@ -553,49 +547,87 @@ class Task:
         if not self.status == "pending":
             logger.logger.warning(f"Task {self.task_id} is not pending: {self.status}")
             return
-        
+
         if not Path(self.work_dir).exists():  # Ensure the work directory exists
             self.status = "failed"
             logger.logger.error(f"Task {self.task_id} failed - work directory '{self.work_dir}' does not exist.")
             self.save(require="pending")
             return
-        
-        # Run the command
+
         self.status = "running"
         logger.logger.info(f"Running task {self.task_id}: `{self.command}` in '{self.work_dir}'")
         self.save(require="pending")
+
+        # Make this task discoverable to the monitor / interrupt logic
         try:
-            if LOG_LEVEL == "DEBUG":
-                result = subprocess.run(self.command.split(), cwd=self.work_dir, capture_output=True, text=True)
-            else:
-                result = subprocess.run(self.command.split(), cwd=self.work_dir)
-            if result.stdout: logger.logger.debug(f"Task `{self.command}` stdout: {result.stdout}")
-            if result.stderr: logger.logger.debug(f"Task `{self.command}` stderr: {result.stderr}")
-            if result.returncode == 0:
+            current_task_file.write_text(json.dumps({
+                "task_id": self.task_id,
+                "command": self.command,
+                "work_dir": self.work_dir,
+                "started_at": time.time(),
+            }))
+        except Exception:
+            pass
+
+        error: object = None
+        try:
+            popen_kwargs = dict(cwd=self.work_dir)
+            if os.name == "posix":
+                popen_kwargs["start_new_session"] = True
+            self.proc = subprocess.Popen(self.command, shell=True, **popen_kwargs)
+            returncode = self._wait_with_interrupt_check()
+
+            if returncode == 0:
                 self.status = "completed"
             else:
-                self.status, error = "failed", "Non-zero exit code"
+                self.status = "failed"
+                if interrupt_file.exists():
+                    error = f"Interrupted by user (exit {returncode})"
+                else:
+                    error = f"Non-zero exit code {returncode}"
         except Exception as e:
-            self.status, error = "failed", e
+            self.status = "failed"
+            error = e
             logger.logger.error(f"Error running task `{self.command}`: {e}")
         except KeyboardInterrupt:
-            self.status, error = "failed", "Keyboard interrupt"
+            self.status = "failed"
+            error = "Keyboard interrupt"
             logger.logger.info(f"Task `{self.command}` interrupted by user.")
+            # Forward to child if it is still alive
+            try:
+                if self.proc and self.proc.poll() is None:
+                    self._send_signal_to_process_group(signal.SIGINT)
+                    try:
+                        self.proc.wait(timeout=INTERRUPT_STAGE_TIMEOUT)
+                    except subprocess.TimeoutExpired:
+                        self._send_signal_to_process_group(signal.SIGKILL)
+            except Exception:
+                pass
         finally:
-            self.save(require="running")  # Save the task status after running
+            self.save(require="running")
+            try:
+                if current_task_file.exists():
+                    current_task_file.unlink()
+            except Exception:
+                pass
+            # Consume the interrupt request after a single task ends
+            try:
+                if interrupt_file.exists():
+                    interrupt_file.unlink()
+            except Exception:
+                pass
             logger.logger.info(f"Task `{self.command}` finished with status: {self.status}")
-            
+
             if self.status == "failed" and SEND_EMAIL:
-                try:
-                    send_email("Task failed", f"""
-                        <p><strong>Command:</strong> <code>{self.command}</code><br>
-                        <strong>Work Directory:</strong> {self.work_dir}</p>
-                        <p>Task end with status <span class="error">failed</span>:</p>
-                        <div class="note">{error}</div>
-                    """, config_env=EMAIL_CONFIG, content_type="html")
-                    logger.logger.info(f"Sent email notification for failed task.")
-                except Exception as e:
-                    logger.logger.error(f"Failed to send email notification for failed task: {e}")
+                body = (f'<p><strong>Command:</strong> <code>{self.command}</code><br>'
+                        f'<strong>Work Directory:</strong> {self.work_dir}</p>'
+                        f'<p>Task end with status <span class="error">failed</span>:</p>'
+                        f'<div class="note">{error}</div>')
+                if send_email(f"Task {self.task_id} failed", body, content_type="html",
+                              footer=f"tasker {tasker_id}"):
+                    logger.logger.info("Sent email notification for failed task.")
+                else:
+                    logger.logger.error("Failed to send email notification for failed task.")
 
 class Tasker:
     def __init__(self):
@@ -629,24 +661,35 @@ class Tasker:
     
     def run(self) -> int:
         """
-        Run all pending tasks, and return the count of tasks run. 
+        Run all pending tasks, and return the count of tasks run.
         Return 'failure' on error.
         """
         count = 0
         while True:
             if pause_file.exists():
                 break  # Exit if pause
-            
+
             status = self.load_1st_pending_task()
-            
+
             if status == "failure" or status is None:  # Error occurred
                 return "failure"
             elif not status:  # No more pending tasks
                 break
-            
+
             else:
                 count += 1
                 self.task.run()
+                # Pause-on-fail mode: if task failed and the toggle file is on, auto-pause
+                if self.task.status == "failed" and pause_on_fail_file.exists():
+                    if not pause_file.exists():
+                        try:
+                            pause_file.touch(exist_ok=True)
+                            logger.logger.warning(
+                                f"[PAUSE-ON-FAIL] Task {self.task.task_id} failed; tasker auto-paused."
+                            )
+                        except Exception as e:
+                            logger.logger.error(f"Failed to auto-pause after failure: {e}")
+                    break
         return count
 
 def timed_input(prompt: str, timeout: float) -> str:
@@ -678,36 +721,77 @@ class Operator:
         files_dir.mkdir(parents=True, exist_ok=True)
 
         global tasker_id, logger, tasker_file, lock_file, run_file, pause_file
+        global interrupt_file, current_task_file, pause_on_fail_file
         tasker_id = _tasker_id
-        logger = Logger(name=str(files_dir / f"tasker_{tasker_id}"), 
+        logger = Logger(name=str(files_dir / f"tasker_{tasker_id}"),
                         level=LOG_LEVEL, width=80, start_from=9)
         tasker_file = files_dir / f"tasker.{tasker_id}.json"
         lock_file = files_dir / f".tasker.{tasker_id}.lock"
         run_file = files_dir / f".tasker.{tasker_id}.run"
         pause_file = files_dir / f".tasker.{tasker_id}.pause"
+        interrupt_file = files_dir / f".tasker.{tasker_id}.interrupt"
+        current_task_file = files_dir / f".tasker.{tasker_id}.current"
+        pause_on_fail_file = files_dir / f".tasker.{tasker_id}.pause_on_fail"
+
+        # If a previous process died holding the run file, clear stale state
+        self._reap_stale_run_file()
 
         self.tasker = Tasker()
         self.tasks: dict = None
         self.n_tasks: int = None
+        self._monitor_server = None
+        self._monitor_thread = None
+
+    def _reap_stale_run_file(self):
+        """If the run file exists but its owner pid is dead, remove it."""
+        if not run_file.exists():
+            return
+        try:
+            text = run_file.read_text().strip()
+            pid = int(text) if text else 0
+            if pid > 0 and _pid_alive(pid):
+                return  # Live owner, leave it
+        except Exception:
+            pass
+        try:
+            run_file.unlink()
+            logger.logger.warning("Removed stale run file from a previous crash.")
+        except Exception as e:
+            logger.logger.error(f"Could not remove stale run file: {e}")
         
-    def run(self):
-        """ Run all pending tasks. """
+    def run(self, monitor_port: Optional[int] = None):
+        """ Run all pending tasks. Optionally start a web monitor on monitor_port. """
         if run_file.exists():
             logger.logger.error(f"Tasker {tasker_id} is running. Exiting.")
             return
         try:
-            run_file.touch(exist_ok=False)  # Create a run file to indicate running state
-            
+            # Atomic create with our PID, so others can detect crashes.
+            try:
+                fd = os.open(str(run_file), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+                os.write(fd, str(os.getpid()).encode())
+                os.close(fd)
+            except FileExistsError:
+                logger.logger.error(f"Tasker {tasker_id} is running. Exiting.")
+                return
+
+            if monitor_port:
+                self._start_monitor(monitor_port)
+
             flag, start_wait, max_wait = False, None, 3 * (24*(60*60))
             while True:
-                run_file.touch(exist_ok=True)  # Make sure the run file exists
-                
+                # Refresh run-file mtime as a heartbeat
+                try:
+                    os.utime(str(run_file), None)
+                except FileNotFoundError:
+                    # Recreate it if a stray cleanup removed it
+                    run_file.write_text(str(os.getpid()))
+
                 n_runs = self.tasker.run()
                 try:
                     if n_runs == "failure":
                         logger.logger.critical("Error running tasks. Require manual intervention.")
                         break
-                    
+
                     if n_runs == 0:
                         if not flag:  # First time no tasks to run
                             if pause_file.exists():
@@ -725,11 +809,10 @@ class Operator:
                                 logger.logger.info("No tasks run for a long time, exiting.")
                                 break
                             else:
-                                run_file.touch(exist_ok=True)  # Make sure the run file exists
                                 time.sleep(10)  # Wait before checking again
                     else:
                         flag = False  # Reset flag if tasks were run
-                
+
                 except KeyboardInterrupt:
                     logger.logger.info("Keyboard interrupt received. Exiting.")
                     break
@@ -737,19 +820,32 @@ class Operator:
                     logger.logger.error(f"Unexpected error when running: {e}")
                     break
         finally:
-            if run_file.exists(): run_file.unlink()  # Remove run file when done
-            else: logger.logger.warning("Run file not found after the run done.")
-    
+            if self._monitor_server is not None:
+                try:
+                    self._monitor_server.shutdown()
+                    self._monitor_server.server_close()
+                except Exception:
+                    pass
+            if run_file.exists():
+                try:
+                    run_file.unlink()
+                except Exception as e:
+                    logger.logger.warning(f"Could not remove run file: {e}")
+            else:
+                logger.logger.warning("Run file not found after the run done.")
+
     @synchronized()
     def auto_lsall_email(self) -> bool:
         try:
             if self._load_tasks():
-                send_email("All tasks done", f"""
-                    Tasker {tasker_id} has completed all tasks.
-                    {get_table_content(self.tasks)}
-                """, config_env=EMAIL_CONFIG, content_type="html")
-                return True
-            else: 
+                body = (f"<p>Tasker <code>{tasker_id}</code> has completed all tasks.</p>"
+                        f"{get_table_content(self.tasks)}")
+                if send_email("All tasks done", body, content_type="html",
+                              footer=f"tasker {tasker_id}"):
+                    return True
+                logger.logger.error("send_email returned failure.")
+                return False
+            else:
                 logger.logger.error("Failed to load tasks. Please check the tasker file.")
                 return False
         except Exception as e:
@@ -816,29 +912,43 @@ class Operator:
         """
         List all tasks.
         'only_pending' to show pending and running tasks.
+        ls/la output is sent to console only — not the log file.
         """
-        logger.logger.info(f"[USER OPERATION] List all {'pending ' if only_pending else ''}tasks")
-        logger.divider.word_line("list")
+        logger.logger.debug(f"[USER OPERATION] List all {'pending ' if only_pending else ''}tasks")
+        logger.divider.word_line("list", console_only=True)
         try:
             if self._load_tasks():
                 if not self.check_valid_tasks():
                     logger.logger.error(f"Task keys are not ordered. Please run `tasker.py {tasker_id} fix` to fix it.")
-                    
-                elif self.n_tasks == 0 or ( only_pending and 
+
+                elif self.n_tasks == 0 or ( only_pending and
                         sum(1 for task in self.tasks.values() if task['status'] in ['pending', 'running']) == 0 ):
-                    logger.divider.write("No tasks in the queue.")
+                    logger.divider.write("No tasks in the queue.", console_only=True)
                 else:
                     for task_id, task_info in self.tasks.items():
                         if only_pending and task_info['status'] not in ['pending', 'running']:
                             continue
-                        logger.divider._write(f"{task_id:>5} | ---[ {task_info['status']} ]---\n"
-                                              f"      | {task_info['cmd']}\n"
-                                              f"      | {task_info['wd']}\n")
+                        status = task_info['status']
+                        color = ""
+                        if sys.stdout.isatty():
+                            color = {
+                                "pending":   "\033[33m",   # yellow
+                                "running":   "\033[36m",   # cyan
+                                "completed": "\033[32m",   # green
+                                "failed":    "\033[31m",   # red
+                            }.get(status, "")
+                        reset = ANSI_RESET if color else ""
+                        logger.divider._write(
+                            f"{task_id:>5} | ---[ {color}{status}{reset} ]---\n"
+                            f"      | {task_info['cmd']}\n"
+                            f"      | {task_info['wd']}\n",
+                            console_only=True,
+                        )
             else: logger.logger.error("Failed to load tasks. Please check the tasker file.")
         except Exception as e:
             logger.logger.error(f"Unexpected error when listing tasks: {e}")
         finally:
-            logger.divider.word_line("list")
+            logger.divider.word_line("list", console_only=True)
     
     def save(self) -> bool:
         """ **Should be wrapped with lock** """
@@ -1145,7 +1255,7 @@ class Operator:
                 else:
                     task_ids = sorted(self.tasks.keys(), key=int)
                     if len(task_ids) == self.n_tasks:
-                        new_tasks = {str(i): self.tasks[task_ids[i - 1]] 
+                        new_tasks = {str(i): self.tasks[task_ids[i - 1]]
                                     for i in range(1, self.n_tasks + 1)}
                         self.tasks = new_tasks
                         if self.save():
@@ -1158,6 +1268,221 @@ class Operator:
             logger.logger.error(f"Unexpected error when fixing task keys: {e}")
         finally:
             logger.divider.word_line("fix")
+
+    # ----- new operations: interrupt, pause-on-fail toggle, monitor ----- #
+
+    def interrupt(self) -> bool:
+        """
+        Request interruption of the currently running task.
+        Drops a marker file that the run loop watches; escalation is automatic.
+        """
+        logger.logger.info("[USER OPERATION] Interrupt running task")
+        if not run_file.exists():
+            logger.logger.warning("Tasker is not running. Nothing to interrupt.")
+            return False
+        try:
+            interrupt_file.touch(exist_ok=True)
+            logger.logger.info(
+                f"Interrupt requested. Escalation: SIGINT → wait {INTERRUPT_STAGE_TIMEOUT}s → "
+                f"double SIGINT → wait {INTERRUPT_STAGE_TIMEOUT}s → SIGKILL."
+            )
+            return True
+        except Exception as e:
+            logger.logger.error(f"Failed to request interrupt: {e}")
+            return False
+
+    def set_pause_on_fail(self, enabled: Optional[bool] = None) -> bool:
+        """
+        Toggle or set the pause-on-fail mode. Returns the new state.
+        Passing None toggles the current state.
+        """
+        if enabled is None:
+            enabled = not pause_on_fail_file.exists()
+        try:
+            if enabled:
+                pause_on_fail_file.touch(exist_ok=True)
+            else:
+                if pause_on_fail_file.exists():
+                    pause_on_fail_file.unlink()
+            logger.logger.info(f"[USER OPERATION] pause-on-fail = {enabled}")
+            return enabled
+        except Exception as e:
+            logger.logger.error(f"Failed to set pause-on-fail: {e}")
+            return pause_on_fail_file.exists()
+
+    # ----- monitor ----- #
+
+    def _build_monitor_handler(operator):
+        """Returns an HTTP request handler class bound to this operator."""
+        op = operator
+
+        class MonitorHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                # Silence default access logging
+                return
+
+            def _send_json(self, payload, code=200):
+                body = json.dumps(payload, default=str).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def _send_html(self, html: str):
+                body = html.encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def _send_text(self, text: str, code=200):
+                body = text.encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                parsed = urllib.parse.urlparse(self.path)
+                path = parsed.path
+                if path in ("/", "/index.html"):
+                    html_path = Path(__file__).parent / "tasker_monitor.html"
+                    if html_path.exists():
+                        self._send_html(html_path.read_text(encoding="utf-8"))
+                    else:
+                        self._send_text(
+                            "tasker_monitor.html not found next to tasker_all-in-one.py",
+                            code=404,
+                        )
+                elif path == "/api/state":
+                    self._send_json(op._monitor_state())
+                elif path == "/api/log":
+                    qs = urllib.parse.parse_qs(parsed.query)
+                    try:
+                        tail = int(qs.get("tail", ["200"])[0])
+                    except ValueError:
+                        tail = 200
+                    self._send_text(op._tail_log(tail))
+                else:
+                    self._send_text("Not found", code=404)
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                raw = self.rfile.read(length) if length else b""
+                try:
+                    payload = json.loads(raw.decode("utf-8")) if raw else {}
+                except Exception:
+                    payload = {}
+                action = urllib.parse.urlparse(self.path).path
+
+                if action == "/api/pause":
+                    op.pause()
+                    self._send_json({"ok": True, "paused": pause_file.exists()})
+                elif action == "/api/resume":
+                    op.resume()
+                    self._send_json({"ok": True, "paused": pause_file.exists()})
+                elif action == "/api/interrupt":
+                    ok = op.interrupt()
+                    self._send_json({"ok": ok})
+                elif action == "/api/pause_on_fail":
+                    enabled = payload.get("enabled")
+                    new_state = op.set_pause_on_fail(enabled)
+                    self._send_json({"ok": True, "enabled": new_state})
+                elif action == "/api/rerun":
+                    pos = int(payload.get("pos", 0))
+                    if pos > 0:
+                        op.rerun(pos)
+                        self._send_json({"ok": True})
+                    else:
+                        self._send_json({"ok": False, "error": "pos required"}, code=400)
+                elif action == "/api/remove":
+                    pos = int(payload.get("pos", 0))
+                    if pos > 0:
+                        # bypass interactive confirmation by calling lower-level path
+                        op._remove_no_confirm(pos)
+                        self._send_json({"ok": True})
+                    else:
+                        self._send_json({"ok": False, "error": "pos required"}, code=400)
+                else:
+                    self._send_text("Not found", code=404)
+
+        return MonitorHandler
+
+    @synchronized()
+    def _remove_no_confirm(self, pos: int):
+        """Monitor-driven remove without TTY confirmation."""
+        try:
+            if not self._load_tasks():
+                return
+            if not self.check_valid_tasks():
+                logger.logger.error("Task keys are not ordered.")
+                return
+            if not self.check_position(pos, self.n_tasks):
+                return
+            if self.tasks[str(pos)]['status'] == 'running':
+                logger.logger.error("Cannot remove a running task.")
+                return
+            removed = self.remove_task(pos)
+            if removed and self.save():
+                logger.logger.info(f"[MONITOR] Removed task at pos {pos}: {removed.get('cmd')}")
+        except Exception as e:
+            logger.logger.error(f"Error in monitor remove: {e}")
+
+    def _monitor_state(self) -> dict:
+        # Snapshot of current tasker state for the UI
+        tasks = {}
+        try:
+            if tasker_file.exists():
+                with open(tasker_file, "r") as f:
+                    tasks = json.load(f)
+        except Exception:
+            pass
+        current = None
+        try:
+            if current_task_file.exists():
+                current = json.loads(current_task_file.read_text())
+        except Exception:
+            pass
+        return {
+            "tasker_id": tasker_id,
+            "running": run_file.exists(),
+            "paused": pause_file.exists(),
+            "pause_on_fail": pause_on_fail_file.exists(),
+            "interrupt_pending": interrupt_file.exists(),
+            "current_task": current,
+            "tasks": tasks,
+            "now": time.time(),
+        }
+
+    def _tail_log(self, n: int = 200) -> str:
+        path = Path(logger.divider.log_file)
+        if not path.exists():
+            return ""
+        try:
+            with path.open("r", encoding="utf-8", errors="replace") as f:
+                lines = f.readlines()
+            return "".join(lines[-n:])
+        except Exception as e:
+            return f"<error reading log: {e}>"
+
+    def _start_monitor(self, port: int):
+        try:
+            handler_cls = self._build_monitor_handler()
+            httpd = socketserver.ThreadingTCPServer(("127.0.0.1", port), handler_cls)
+            httpd.daemon_threads = True
+            self._monitor_server = httpd
+            self._monitor_thread = threading.Thread(
+                target=httpd.serve_forever, name=f"tasker-monitor-{port}", daemon=True
+            )
+            self._monitor_thread.start()
+            logger.logger.info(f"Monitor running at http://127.0.0.1:{port}/")
+        except OSError as e:
+            logger.logger.error(f"Failed to start monitor on port {port}: {e}")
+        except Exception as e:
+            logger.logger.error(f"Monitor startup error: {e}")
 
 def get_table_content(tasks: dict) -> str:
     td_class = {"completed": "success", "failed": "error", "running": "warning", "pending": "warning"}
@@ -1174,24 +1499,21 @@ def get_table_content(tasks: dict) -> str:
             </thead>
             <tbody>
     """
-    
+
     for task_id, task_info in tasks.items():
         if not all (k in task_info.keys() for k in ["status", "cmd", "wd"]):
-            raise ValueError("Each item in JSON must contain 'status', 'cmd', and 'wd' keys")
-        if not task_info['status'] in ["completed", "failed"]:
-            if task_info['status'] in ["running", "pending"]:
-                raise Warning("Status NOT 'completed' or 'failed'")
-            raise ValueError(f"Invalid status: {task_info['status']}")
-        
+            continue
+        status = task_info['status']
+        cls = td_class.get(status, "warning")
         table_content += f"""
                 <tr>
                     <td class="id-cell">{task_id}</td>
-                    <td class="status-cell"><span class="{td_class[task_info['status']]}">{task_info['status']}</span></td>
+                    <td class="status-cell"><span class="{cls}">{status}</span></td>
                     <td class="command-cell"><code>{task_info['cmd']}</code></td>
                     <td class="directory-cell">{task_info['wd']}</td>
                 </tr>
         """
-    
+
     table_content += """
             </tbody>
         </table>
@@ -1203,32 +1525,51 @@ def get_table_content(tasks: dict) -> str:
 def main(args):
     operator = Operator(args.tasker_id)
 
+    monitor_port = None
+    if getattr(args, "monitor", None) is not None:
+        # --monitor without value is False (sentinel below); with int value uses it
+        monitor_port = args.monitor if isinstance(args.monitor, int) and args.monitor else DEFAULT_MONITOR_PORT
+
     if args.mode == "run":
-        operator.run()
-    
+        operator.run(monitor_port=monitor_port)
+
     elif args.mode == "pause":
         operator.pause()
-    
+
     elif args.mode == "resume":
         operator.resume()
-    
+
+    elif args.mode == "interrupt":
+        operator.interrupt()
+
+    elif args.mode == "pof":
+        # toggle pause-on-fail; optional first positional arg "on"/"off"
+        arg = args.extra[0].lower() if args.extra else None
+        if arg in ("on", "true", "1", "yes"):
+            new_state = operator.set_pause_on_fail(True)
+        elif arg in ("off", "false", "0", "no"):
+            new_state = operator.set_pause_on_fail(False)
+        else:
+            new_state = operator.set_pause_on_fail(None)
+        print(f"pause-on-fail: {'ON' if new_state else 'OFF'}")
+
     elif args.mode == "ls":
         operator.list(only_pending=True)
-    
+
     elif args.mode == "la":
         operator.list(only_pending=False)
-    
+
     elif args.mode == "add":
         command = input("Command: ").strip()
         work_dir = input(f"Work directory: (default '.') ").strip() or CWD_PATH
         operator.append(command, work_dir)
-    
+
     elif args.mode == "in":
         position = int(input("Position to insert at: "))
         command = input("Command: ").strip()
         work_dir = input(f"Work directory: (default '.') ").strip() or CWD_PATH
         operator.insert(position, command, work_dir)
-    
+
     elif args.mode == "rm":
         position = int(input("Position to remove: "))
         operator.remove(position)
@@ -1237,7 +1578,7 @@ def main(args):
         pos = int(input("Position to move: "))
         target_pos = int(input("Target position: "))
         operator.move(pos, target_pos)
-    
+
     elif args.mode == "rerun":
         position = int(input("Position to rerun: "))
         operator.rerun(position)
@@ -1246,7 +1587,7 @@ def main(args):
         pos1 = int(input("Position 1 to swap: "))
         pos2 = int(input("Position 2 to swap: "))
         operator.swap(pos1, pos2)
-    
+
     elif args.mode == "clr":
         status_str = input("Status to clear: p - pending, \n"
                            "                 c - completed, \n"
@@ -1257,32 +1598,43 @@ def main(args):
         if "c" in status_str: status.append("completed")
         if "f" in status_str: status.append("failed")
         operator.clear(status)
-    
+
     elif args.mode == "fix":
         operator.fix()
-    
+
     elif args.mode == "help":
         print("Available modes:")
-        print("  run       - Run all pending tasks")
-        print("  pause     - Pause the tasker")
-        print("  resume    - Resume the tasker")
-        print("  ls        - List all pending tasks")
-        print("  la        - List all tasks")
-        print("  add       - Add a new task")
-        print("  in        - Insert a task at a specific position")
-        print("  rm        - Remove a task at a specific position")
-        print("  mv        - Move a task to a different position")
-        print("  rerun     - Rerun a task at a specific position")
-        print("  swap      - Swap two tasks at specified positions")
-        print("  clr       - Clear tasks with specific status")
-        print("  fix       - Fix task keys to be ordered")
-    
+        print("  run         - Run all pending tasks (use --monitor [PORT] for the web UI)")
+        print("  pause       - Pause the tasker")
+        print("  resume      - Resume the tasker")
+        print("  interrupt   - Interrupt the currently running task (escalates SIGINT → KILL)")
+        print("  pof [on|off] - Toggle (or set) 'pause if task fails' mode")
+        print("  ls          - List pending tasks (console only, not logged)")
+        print("  la          - List all tasks (console only, not logged)")
+        print("  add         - Add a new task")
+        print("  in          - Insert a task at a specific position")
+        print("  rm          - Remove a task at a specific position")
+        print("  mv          - Move a task to a different position")
+        print("  rerun       - Rerun a task at a specific position")
+        print("  swap        - Swap two tasks at specified positions")
+        print("  clr         - Clear tasks with specific status")
+        print("  fix         - Fix task keys to be ordered")
+
     else:
         logger.logger.error(f"Unknown mode: {args.mode}")
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Simple queue-based task runner.")
     parser.add_argument("tasker_id", type=str, help="Tasker ID to identify the task queue")
-    parser.add_argument("mode", type=str, help="Execute mode")
+    parser.add_argument("mode", type=str, help="Execute mode (try `help`)")
+    parser.add_argument("extra", nargs="*", help="Optional positional args for some modes")
+    parser.add_argument(
+        "--monitor",
+        nargs="?",
+        type=int,
+        const=DEFAULT_MONITOR_PORT,
+        default=None,
+        help=f"Start the web monitor on the given port (default {DEFAULT_MONITOR_PORT}) when running `run`",
+    )
     args = parser.parse_args()
     main(args)
