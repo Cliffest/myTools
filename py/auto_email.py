@@ -5,11 +5,13 @@ Requirements:
 Usage examples:
     python auto_email.py <title> <mainbody> [--footer <footer>]
     python auto_email.py "A Test Email" "<p>This is a test email with <strong>HTML</strong> content.</p>" --footer "This email was sent by hand"
-    python auto_email.py "Email title, should less than 50 characters" "$(cat /tmp/email-body.txt)" --footer "This email was sent by hand"
+    python auto_email.py "Email title, should less than 150 characters" "$(cat /tmp/email-body.txt)" --footer "This email was sent by hand"
 """
-SOCKS_PORT = 63333  # Set to None if not using SOCKS proxy
-                    # localhost:SOCKS_PORT will be used as the SOCKS proxy
-if SOCKS_PORT in range(1, 65536):
+import os
+net_port = int(os.getenv('NET_PORT')) if os.getenv('NET_PORT') is not None else None
+SOCKS_PORT = net_port  # Set to None if not using SOCKS proxy
+                       # localhost:SOCKS_PORT will be used as the SOCKS proxy
+if SOCKS_PORT in range(1, 65535 +1):
     import socks  # pip install PySocks
     import socket
     socks.set_default_proxy(socks.SOCKS5, "127.0.0.1", SOCKS_PORT)
@@ -19,13 +21,12 @@ elif SOCKS_PORT is not None:
 
 import argparse
 import datetime
-import os
 import smtplib
 from dotenv import load_dotenv  # pip install python-dotenv
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 
-MAX_SUBJECT_LENGTH = 50
+MAX_SUBJECT_LENGTH = 150
 
 def load_config(config_env):
     env_path = os.path.expanduser(config_env)

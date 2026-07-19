@@ -2,7 +2,10 @@
 """
 Run a shell command and send an email when it finishes.
 
-Usage:
+Requirements: (auto_email.py)
+    pip install python-dotenv
+    pip install PySocks  # if using SOCKS proxy
+Usage examples:
     python notify-run.py "Email Title" "python train.py --log-file 'log/train.log'"
 """
 
@@ -17,6 +20,11 @@ import time
 
 MAX_CAPTURED_ERROR_CHARS = 2000
 EMAIL_SCRIPT_PATH = "~/my/auto_email.py"
+
+# Check requirements of email script
+import dotenv  # pip install python-dotenv
+if os.getenv('NET_PORT') is not None:
+    import socks  # pip install PySocks
 
 
 class NotifyRunLog:
@@ -169,13 +177,13 @@ def send_notification(title, body):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Run a command and send a completion email.")
+    parser.add_argument("title", help="Email title")
+    parser.add_argument("command", help="Command to run, quoted as one shell command string")
     parser.add_argument(
         "--log-file",
         default=None,
         help="Path for notify-run's own log. Defaults to /tmp/notify-run_<id>.log.",
     )
-    parser.add_argument("title", help="Email title")
-    parser.add_argument("command", help="Command to run, quoted as one shell command string")
     args = parser.parse_args(argv)
 
     log_path = args.log_file or "/tmp/notify-run_{}.log".format(os.getpid())

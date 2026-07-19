@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# Function: uv wrapper for NAS projects
+# - This file path: $HOME/.local/bin/uvl
+# - Require env variable: $LOCAL_SSD
+# - Require unique project name
+
+project_name=$(basename "$PWD")
+export UV_PROJECT_ENVIRONMENT="$LOCAL_SSD/ENV/uv_venvs/$project_name"
+exec uv "$@"

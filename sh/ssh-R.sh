@@ -396,7 +396,7 @@ run_tunnel_worker() {
     # Pre-clean on first launch if we suspect leftover state from a previous run
     local first_launch=1
 
-    log_summary "$server" "Worker started → ${ssh_alias}:${remote_port} ← ${local_host}:${local_port}"
+    log_summary "$server" "Worker started  ${local_host}:${local_port} → ${ssh_alias}:${remote_port}"
 
     # ── Kill current SSH child GRACEFULLY ─────────────────────────────────────
     # SIGTERM first → SSH sends "close port forward" to remote sshd → sshd
