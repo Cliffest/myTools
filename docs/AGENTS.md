@@ -9,3 +9,7 @@ When there is `#email` mark at the beginning of user prompt, signifies that you 
 ## Commit Messages
 
 When generating `git commit` messages, follow the Bilingual Conventional-Commit rules in `docs/instructions.commit-style.md`.
+
+## After modifications
+
+If you made any modifications for the experiment, there will be an external agent review your relevant changes with instructions in `docs/role.changes-reviewer.md`.
